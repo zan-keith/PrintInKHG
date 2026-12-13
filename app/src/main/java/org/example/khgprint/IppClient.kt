@@ -56,19 +56,25 @@ class IppClient {
         duplex: Boolean = false,
         colorMode: String = "Color"
     ): IppReply {
-        val request = makeRequest(0x0002, username) { out ->
+        require(copies in 1..99) { "Copies must be between 1 and 99" }
+        val request = makeRequest(0x0002, username, extra = { out ->
             addAttribute(out, 0x42, "job-name", "KHG Android PDF")
             addAttribute(out, 0x49, "document-format", "application/pdf")
-            addAttribute(out, 0x21, "copies", copies.toString())
+            addBoolean(out, "ipp-attribute-fidelity", true)
+        }, jobAttributes = { out ->
+            addInteger(out, "copies", copies)
             addAttribute(out, 0x44, "sides", if (duplex) "two-sided-long-edge" else "one-sided")
             addAttribute(out, 0x44, "print-color-mode", if (colorMode == "Color") "color" else "monochrome")
             if (pageRange != "All pages") addPageRanges(out, pageRange)
-        }
+        })
         val pdf = resolver.openInputStream(pdfUri)?.use { it.readBytes() }
             ?: error("Cannot open selected PDF")
         val firstAttempt = runCatching { post(username, password, request, pdf) }
         val result = firstAttempt.getOrNull()
-        val httpRetry = (firstAttempt.exceptionOrNull() as? HttpResponseException)?.code in setOf(400, 411, 502)
+        val httpRetry = (firstAttempt.exceptionOrNull() as? HttpResponseException)?.code in setOf(400, 411)
+        if (copies != 1 && (httpRetry || result?.isOptionalAttributesError() == true)) {
+            throw IOException("The printer rejected the requested copy count or print settings. No fallback was sent.")
+        }
         if (result != null && !result.isOptionalAttributesError() && !httpRetry) return result
         if (result == null && !httpRetry) throw firstAttempt.exceptionOrNull()!!
 
@@ -99,6 +105,7 @@ class IppClient {
             out.writeByte(0x33) // rangeOfInteger
             out.writeShort(nameBytes.size)
             out.write(nameBytes)
+            out.writeShort(8)
             out.writeInt(start)
             out.writeInt(end)
         }
@@ -108,6 +115,7 @@ class IppClient {
     private fun makeRequest(
         operation: Int,
         username: String,
+        jobAttributes: ((DataOutputStream) -> Unit)? = null,
         extra: (DataOutputStream) -> Unit
     ): ByteArray {
         val buffer = ByteArrayOutputStream()
@@ -122,9 +130,20 @@ class IppClient {
         addAttribute(out, 0x45, "printer-uri", PRINTER_URI)
         addAttribute(out, 0x42, "requesting-user-name", username)
         extra(out)
+        if (jobAttributes != null) { out.writeByte(0x02); jobAttributes(out) }
         out.writeByte(0x03) // end-of-attributes-tag
         out.flush()
         return buffer.toByteArray()
+    }
+
+    private fun addInteger(out: DataOutputStream, name: String, value: Int) {
+        val n = name.toByteArray(Charsets.UTF_8)
+        out.writeByte(0x21); out.writeShort(n.size); out.write(n); out.writeShort(4); out.writeInt(value)
+    }
+
+    private fun addBoolean(out: DataOutputStream, name: String, value: Boolean) {
+        val n = name.toByteArray(Charsets.UTF_8)
+        out.writeByte(0x22); out.writeShort(n.size); out.write(n); out.writeShort(1); out.writeByte(if (value) 1 else 0)
     }
 
     private fun addAttribute(out: DataOutputStream, tag: Int, name: String, value: String) {
